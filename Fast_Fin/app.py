@@ -1,9 +1,13 @@
-from news_sources.google_rss import get_google_news
-from news_sources.bing_rss import get_bing_news
-from utils.risk_calculator import analyze_sentiment, aggregate_sentiment
+from nlp.topics import enrich_with_topics
 import streamlit as st
 from tickers import tickers
 from streamlit.components.v1 import html
+from nlp.ingest import fetch_news_bundle
+from nlp.relevance import enrich_with_relevance
+from datetime import datetime, timezone
+from nlp.sentiment import SentimentEngine
+from nlp.aggregate import score_items, aggregate
+
 
 # Page config
 st.set_page_config(
@@ -110,6 +114,20 @@ def gauge_html(label: str, avg_score: float) -> str:
     </div>
     """
 
+def time_ago(iso_utc: str) -> str:
+    try:
+        dt = datetime.strptime(iso_utc, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except Exception:
+        return ""
+    delta = datetime.now(tz=timezone.utc) - dt
+    sec = int(delta.total_seconds())
+    if sec < 60: return f"{sec}s ago"
+    mins = sec // 60
+    if mins < 60: return f"{mins}m ago"
+    hrs = mins // 60
+    if hrs < 24: return f"{hrs}h ago"
+    days = hrs // 24
+    return f"{days}d ago"
 
 # ----- Data -----
 ticker_list = list(tickers.keys())
@@ -125,6 +143,8 @@ selected_ticker = st.selectbox(
     ticker_list,
     format_func=lambda x: company_map[x]
 )
+
+sent_engine = SentimentEngine(use_finbert=True, cache_ttl_minutes=60)
 
 st.markdown(
     f"<h2 style='text-align:center;'>Risk Indicator for: {company_map[selected_ticker]} ({selected_ticker})</h2>",
@@ -144,42 +164,78 @@ with gauge_slot.container():
 st.markdown("---")
 st.markdown("### Latest News")
 
-# Fetch news
-google_items = get_google_news(selected_ticker, n=3)
-bing_items = get_bing_news(selected_ticker, n=3)
+# Fetch, normalize, deduplicate, cache
+news_items = fetch_news_bundle(selected_ticker, per_source=5, cache_ttl_minutes=5)
 
-sources = [
-    ("Google News", google_items),
-    ("Bing News", bing_items),
-]
+# Enrich with relevance and filter
+company_name = company_map[selected_ticker]
+relevant_items = enrich_with_relevance(news_items, company_name, selected_ticker, threshold=0.50)
+relevant_items = enrich_with_topics(relevant_items)
+
+# --- Weighted scoring & aggregation ---
+scored = score_items(relevant_items, sent_engine)
+agg = aggregate(scored)
+
+final_label = agg["final_label"]
+final_score = agg["final_score"]     # -1..+1
+confidence = agg["confidence"]       # 0..100
+
+# ---- Quick UI table (overview) ----
+if relevant_items:
+    import pandas as pd
+    # Instead of iterating relevant_items, iterate 'scored'
+    table_rows = []
+    for x in scored:
+        table_rows.append({
+            "Publisher": x.publisher,
+            "Time": time_ago(x.published_at),
+            "Topic Guess": ", ".join(x.topics) if x.topics else "",
+            "Relevance": round(x.relevance, 2),
+            "Polarity": round(x.polarity, 3),
+            "Weight": round(x.weight, 3),
+            "Weighted": round(x.weighted_score, 3),
+            "Title": x.title,
+            "Link": x.link,
+        })
+    df = pd.DataFrame(table_rows)
+    # Make Title clickable (Streamlit supports markdown links in st.markdown; for dataframe we keep a separate column)
+    st.markdown("#### Headlines (filtered for relevance)")
+    st.dataframe(df[["Publisher", "Time", "Topic Guess", "Relevance", "Title", "Link"]], use_container_width=True, hide_index=True)
+else:
+    st.info("No clearly relevant headlines found for this ticker in the last fetch.")
+
+st.markdown("---")
+st.markdown("### Latest News (by source)")
+
+# Group by source for the detailed sentiment list under the table
+sources = {}
+for it in relevant_items:
+    sources.setdefault(it["source"], []).append(it)
 
 all_titles = []
-for source_name, items in sources:
+for source_name, items in sources.items():
     st.markdown(f"**{source_name}:**")
     if not items:
         st.info("No items found.")
         continue
 
     for it in items:
-        title = it["title"]
-        link = it["link"]
-        sent = analyze_sentiment(title)
-        label = sent["buy_hold_sell"]
-        compound = sent["compound"]
+        title = it["display_title"]
+        link = it["url"]
+        res = sent_engine.score(title)
+        label = res.label
+        compound = res.polarity
         all_titles.append(title)
         st.write(f"- [{title}]({link}) — **{label}** (score {compound:.3f})")
 
-# Compute and render gauge at the reserved top spot
-if all_titles:
-    agg = aggregate_sentiment(all_titles)
-    label = agg["buy_hold_sell"]
-    avg_score = agg["avg_compound"]
-
+# Compute and render gauge at the reserved top spot (unchanged)
+if scored:
     gauge_slot.empty()
     with gauge_slot.container():
-        left, mid, right = st.columns([1, 2, 1])   # middle column is wider
+        left, mid, right = st.columns([1, 2, 1])
         with mid:
-            st.markdown(gauge_html(label, avg_score), unsafe_allow_html=True)
+            st.markdown(gauge_html(final_label, final_score), unsafe_allow_html=True)
+            st.caption(f"Confidence: {confidence:.1f}%  •  Items: {agg['n_items']}")
 else:
     gauge_slot.empty()
     with gauge_slot.container():
@@ -189,4 +245,5 @@ else:
                 "<div style='font-size:48px; text-align:center; color:#a00;'>No headlines found to compute sentiment.</div>",
                 unsafe_allow_html=True
             )
+
 
